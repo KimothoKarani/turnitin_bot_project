@@ -5,23 +5,21 @@ Handles commands and messages from users
 import os
 import logging
 from datetime import date
-
 from django.conf import settings
 from django.utils import timezone
 from asgiref.sync import sync_to_async
 from telegram import Update
 from telegram.ext import ContextTypes
-
 from .models import TelegramUser, Document, UserUsage
+from .tasks import process_document_submission  # ← IMPORT THIS
 
 logger = logging.getLogger(__name__)
-
 
 async def handle_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles start command"""
     user = update.effective_user
 
-    # Create or get user - FIXED SYNTAX
+    # Create or get user
     telegram_user, created = await sync_to_async(TelegramUser.objects.get_or_create)(
         telegram_id=user.id,
         defaults={
@@ -41,15 +39,14 @@ async def handle_start_command(update: Update, context: ContextTypes.DEFAULT_TYP
         f"Receive detailed similarity reports\n\n"
         f"**Commands:**\n"
         f"/start - Show this message\n"
-        f"/check <id> - Check submission status\n"
+        f"/check A3X9K2M7 - Check submission status\n"
         f"/history - View your submissions\n"
         f"/help - Get help\n\n"
         f"💡 **Tip:** Simply send me a document to get started!"
     )
 
     await update.message.reply_text(welcome_message, parse_mode='Markdown')
-    logger.info(f"User {user.id} started the bot")
-
+    logger.info(f"User {user.id} started the bot (Created: {created})")
 
 async def handle_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /help command"""
@@ -62,34 +59,38 @@ async def handle_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         "• PDF (.pdf)\n"
         "• Word (.docx, .doc)\n"
         "• Text (.txt)\n\n"
+        "**Commands:**\n"
+        "• /start - Get started\n"
+        "• /check A3X9K2M7 - Check submission status\n"
+        "• /history - View your submissions\n"
+        "• /help - Show this message\n\n"
         "**Limits:**\n"
         "• Max file size: 20MB\n"
         "• Max submissions: 10 per day\n\n"
         "**Need Help?**\n"
         "Contact: support@bustboredom.com"
     )
-
     await update.message.reply_text(help_text, parse_mode='Markdown')
 
-
 async def handle_check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /check <id> command"""
+    """Handle /check <short_code> command"""
     user = update.effective_user
 
     if not context.args:
         await update.message.reply_text(
-            "Usage: `/check <submission_id>`\n\n"
-            "Example: `/check 123`",
-            parse_mode='Markdown'
+            "Usage: /check <code>\n\n"
+            "Example: /check A3X9K2M7"
         )
         return
 
     try:
-        doc_id = int(context.args[0])
+        short_code = context.args[0].upper()
 
-        # FIXED: Wrap in lambda for proper sync_to_async
+        # Get user
         telegram_user = await sync_to_async(lambda: TelegramUser.objects.get(telegram_id=user.id))()
-        document = await sync_to_async(lambda: Document.objects.get(id=doc_id, user=telegram_user))()
+
+        # Get document by short_code
+        document = await sync_to_async(lambda: Document.objects.get(short_code=short_code, user=telegram_user))()
 
         status_emoji = {
             'pending': '🔄',
@@ -101,6 +102,7 @@ async def handle_check_command(update: Update, context: ContextTypes.DEFAULT_TYP
         message = (
             f"{status_emoji.get(document.status, '❓')} **Status:** {document.status.title()}\n"
             f"📄 **File:** {document.file_name}\n"
+            f"🔖 **Code:** {document.short_code}\n"
         )
 
         if document.status == 'completed':
@@ -117,20 +119,26 @@ async def handle_check_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(message, parse_mode='Markdown')
 
     except ValueError:
-        await update.message.reply_text("❌ Invalid submission ID. Must be a number.")
+        await update.message.reply_text("❌ Invalid code format. Use format like: A3X9K2M7")
     except TelegramUser.DoesNotExist:
-        await update.message.reply_text("❌ User not found.")
+        await update.message.reply_text("❌ User not found. Please use /start first.")
     except Document.DoesNotExist:
-        await update.message.reply_text("❌ Submission not found or doesn't belong to you.")
-
+        await update.message.reply_text("❌ Document not found or doesn't belong to you.")
 
 async def handle_history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /history command"""
     user = update.effective_user
 
     try:
-        # FIXED: Proper sync_to_async usage
-        telegram_user = await sync_to_async(lambda: TelegramUser.objects.get(telegram_id=user.id))()
+        # Get or create user (in case they never used /start)
+        telegram_user, created = await sync_to_async(TelegramUser.objects.get_or_create)(
+            telegram_id=user.id,
+            defaults={
+                'username': user.username,
+                'first_name': user.first_name,
+                'last_name': user.last_name,
+            }
+        )
 
         # Get documents list
         documents = await sync_to_async(lambda: list(
@@ -155,7 +163,7 @@ async def handle_history_command(update: Update, context: ContextTypes.DEFAULT_T
             }
 
             message += (
-                f"{status_emoji[doc.status]} ID: `{doc.id}` - {doc.file_name}\n"
+                f"{status_emoji[doc.status]} {doc.short_code} - {doc.file_name}\n"
                 f"   Status: {doc.status.title()}"
             )
 
@@ -164,101 +172,109 @@ async def handle_history_command(update: Update, context: ContextTypes.DEFAULT_T
 
             message += "\n\n"
 
-        message += "\nUse `/check <id>` for detailed results."
+        message += "\nUse /check <code> for detailed results.\nExample: /check A3X9K2M7"
 
         await update.message.reply_text(message, parse_mode='Markdown')
 
-    except TelegramUser.DoesNotExist:
-        await update.message.reply_text("❌ User not found. Please use /start first.")
-
+    except Exception as e:
+        logger.error(f"Error in history command: {e}", exc_info=True)
+        await update.message.reply_text(
+            "❌ An error occurred. Please try again or use /start first."
+        )
 
 async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle document uploads"""
     user = update.effective_user
     document = update.message.document
 
-    # Get or create user - FIXED
-    telegram_user, _ = await sync_to_async(TelegramUser.objects.get_or_create)(
-        telegram_id=user.id,
-        defaults={
-            'username': user.username,
-            'first_name': user.first_name,
-            'last_name': user.last_name,
-        }
-    )
-
-    # Check if user is blocked
-    if telegram_user.is_blocked:
-        await update.message.reply_text(
-            "🚫 Your account has been blocked. Contact support for assistance."
+    try:
+        # Get or create user
+        telegram_user, _ = await sync_to_async(TelegramUser.objects.get_or_create)(
+            telegram_id=user.id,
+            defaults={
+                'username': user.username,
+                'first_name': user.first_name,
+                'last_name': user.last_name,
+            }
         )
-        return
 
-    # Check daily limit
-    today = date.today()
-    usage, _ = await sync_to_async(UserUsage.objects.get_or_create)(
-        user=telegram_user,
-        date=today,
-    )
+        # Check if user is blocked
+        if telegram_user.is_blocked:
+            await update.message.reply_text(
+                "🚫 Your account has been blocked. Contact support for assistance."
+            )
+            return
 
-    if usage.documents_submitted >= 10:
-        await update.message.reply_text(
-            "⚠️ You've reached your daily limit of 10 submissions.\n"
-            "Please try again tomorrow or upgrade to premium."
+        # Check daily limit
+        today = date.today()
+        usage, _ = await sync_to_async(UserUsage.objects.get_or_create)(
+            user=telegram_user,
+            date=today,
         )
-        return
 
-    # Check file size (20MB limit)
-    if document.file_size > 20 * 1024 * 1024:
-        await update.message.reply_text(
-            "❌ File too large! Maximum size is 20MB.\n"
-            "Please compress or split your document."
+        if usage.documents_submitted >= 10:
+            await update.message.reply_text(
+                "⚠️ You've reached your daily limit of 10 submissions.\n"
+                "Please try again tomorrow or upgrade to premium."
+            )
+            return
+
+        # Check file size (20MB limit)
+        if document.file_size > 20 * 1024 * 1024:
+            await update.message.reply_text(
+                "❌ File too large! Maximum size is 20MB.\n"
+                "Please compress or split your document."
+            )
+            return
+
+        # Check file type
+        allowed_extensions = ['.pdf', '.docx', '.doc', '.txt']
+        file_ext = os.path.splitext(document.file_name)[1].lower()
+
+        if file_ext not in allowed_extensions:
+            await update.message.reply_text(
+                f"❌ Unsupported file type: {file_ext}\n"
+                f"Supported formats: PDF, DOCX, DOC, TXT"
+            )
+            return
+
+        # Download file
+        file = await context.bot.get_file(document.file_id)
+        file_path = f"/tmp/{file.file_unique_id}_{document.file_name}"
+        await file.download_to_drive(file_path)
+
+        # Create document record
+        doc = await sync_to_async(Document.objects.create)(
+            user=telegram_user,
+            file_name=document.file_name,
+            file_size=document.file_size,
+            file_path=file_path,
+            telegram_file_id=document.file_id,
         )
-        return
 
-    # Check file type
-    allowed_extensions = ['.pdf', '.docx', '.doc', '.txt']
-    file_ext = os.path.splitext(document.file_name)[1].lower()
+        # Update usage
+        usage.documents_submitted += 1
+        await sync_to_async(usage.save)()
 
-    if file_ext not in allowed_extensions:
+        # Send confirmation
         await update.message.reply_text(
-            f"❌ Unsupported file type: {file_ext}\n"
-            f"Supported formats: PDF, DOCX, DOC, TXT"
+            f"📄 Received: {document.file_name}\n"
+            f"📊 Size: {document.file_size / 1024:.1f} KB\n\n"
+            f"⏳ Processing... This may take a few minutes.\n"
+            f"🔖 Submission Code: {doc.short_code}\n\n"
+            f"Use /check {doc.short_code} to check status!"
         )
-        return
 
-    # Download file
-    file = await context.bot.get_file(document.file_id)
-    file_path = f"/tmp/{file.file_unique_id}_{document.file_name}"
-    await file.download_to_drive(file_path)
+        # ✅ FIXED: Trigger Celery task
+        await sync_to_async(process_document_submission.delay)(doc.id)
 
-    # Create document record - FIXED
-    doc = await sync_to_async(Document.objects.create)(
-        user=telegram_user,
-        file_name=document.file_name,
-        file_size=document.file_size,
-        file_path=file_path,
-        telegram_file_id=document.file_id,
-    )
+        logger.info(f"Document {doc.id} uploaded by user {user.id} and queued for processing")
 
-    # Update usage - FIXED
-    usage.documents_submitted += 1
-    await sync_to_async(usage.save)()
-
-    # Send confirmation
-    await update.message.reply_text(
-        f"📄 Received: {document.file_name}\n"
-        f"📊 Size: {document.file_size / 1024:.1f} KB\n\n"
-        f"⏳ Processing... This may take a few minutes.\n"
-        f"📌 Submission ID: {doc.id}\n\n"
-        f"I'll notify you when complete!"
-    )
-
-    # TODO: Queue for processing with Celery
-    # process_document_submission.delay(doc.id)
-
-    logger.info(f"Document {doc.id} uploaded by user {user.id}")
-
+    except Exception as e:
+        logger.error(f"Error handling document upload: {e}", exc_info=True)
+        await update.message.reply_text(
+            "❌ An error occurred while uploading your document. Please try again."
+        )
 
 async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle unknown commands"""
@@ -266,7 +282,6 @@ async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_T
         "Unknown command.\n\n"
         "Use /help to see available commands."
     )
-
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle regular text messages"""

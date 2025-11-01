@@ -3,6 +3,8 @@ Telegram Bot Models
 """
 from django.db import models
 from django.utils import timezone
+import uuid
+import secrets
 
 
 class TelegramUser(models.Model):
@@ -33,6 +35,23 @@ class Document(models.Model):
         ('completed', 'Completed'),
         ('failed', 'Failed'),
     ]
+
+    # UUID as primary key for security
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+        help_text="Unique identifier for the document"
+    )
+
+    # Short code for user-friendly reference
+    short_code = models.CharField(
+        max_length=8,
+        unique=True,
+        editable=False,
+        db_index=True,
+        help_text="Short code for easy reference (e.g., A3X9K2M7)"
+    )
 
     user = models.ForeignKey(
         TelegramUser,
@@ -68,9 +87,27 @@ class Document(models.Model):
         verbose_name = "Document"
         verbose_name_plural = "Documents"
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['short_code']),
+            models.Index(fields=['user', '-created_at']),
+            models.Index(fields=['status']),
+        ]
+
+    def save(self, *args, **kwargs):
+        """Generate short code if not exists"""
+        if not self.short_code:
+            # Generate unique 8-character code
+            # Using characters that avoid confusion: no 0/O, 1/I/L
+            chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+            while True:
+                code = ''.join(secrets.choice(chars) for _ in range(8))
+                if not Document.objects.filter(short_code=code).exists():
+                    self.short_code = code
+                    break
+        super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.file_name} - {self.get_status_display()}"
+        return f"{self.short_code} - {self.file_name} - {self.get_status_display()}"
 
     def mark_processing(self):
         """Mark document as processing"""
@@ -109,6 +146,7 @@ class UserUsage(models.Model):
         verbose_name = "User Usage"
         verbose_name_plural = "User Usage Stats"
         unique_together = ['user', 'date']
+        ordering = ['-date']
 
     def __str__(self):
         return f"{self.user.first_name} - {self.date}: {self.documents_submitted} docs"
