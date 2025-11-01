@@ -1,12 +1,11 @@
-'''
+"""
 Telegram Bot Message Handlers
 Handles commands and messages from users
-'''
+"""
 import os
 import logging
 from datetime import date
 
-from IPython.core.magic_arguments import defaults
 from django.conf import settings
 from django.utils import timezone
 from asgiref.sync import sync_to_async
@@ -19,11 +18,11 @@ logger = logging.getLogger(__name__)
 
 
 async def handle_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    '''Handles start command'''
+    """Handles start command"""
     user = update.effective_user
 
-    # Create or get user
-    telegram_user, created = await sync_to_async(TelegramUser.objects.get_or_create(user=user))(
+    # Create or get user - FIXED SYNTAX
+    telegram_user, created = await sync_to_async(TelegramUser.objects.get_or_create)(
         telegram_id=user.id,
         defaults={
             'username': user.username,
@@ -84,15 +83,13 @@ async def handle_check_command(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode='Markdown'
         )
         return
+
     try:
         doc_id = int(context.args[0])
-        telegram_user = await sync_to_async(TelegramUser.objects.get)(
-            telegram_id=user.id
-        )
-        document = await sync_to_async(Document.objects.get)(
-            id=doc_id,
-            user=telegram_user
-        )
+
+        # FIXED: Wrap in lambda for proper sync_to_async
+        telegram_user = await sync_to_async(lambda: TelegramUser.objects.get(telegram_id=user.id))()
+        document = await sync_to_async(lambda: Document.objects.get(id=doc_id, user=telegram_user))()
 
         status_emoji = {
             'pending': '🔄',
@@ -130,45 +127,49 @@ async def handle_check_command(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /history command"""
     user = update.effective_user
-    telegram_user = await sync_to_async(TelegramUser.objects.get)(
-        telegram_id=user.id
-    )
 
-    documents = await sync_to_async(list)(
-        Document.objects.filter(
-            user=telegram_user
-        ).order_by('-created_at')[:10]
-    )
+    try:
+        # FIXED: Proper sync_to_async usage
+        telegram_user = await sync_to_async(lambda: TelegramUser.objects.get(telegram_id=user.id))()
 
-    if not documents:
-        await update.message.reply_text(
-            "📭 No submissions yet.\n\n"
-            "Send me a document to get started!"
-        )
-        return
-    message = "📋 **Your Recent Submissions:**\n\n"
+        # Get documents list
+        documents = await sync_to_async(lambda: list(
+            Document.objects.filter(user=telegram_user).order_by('-created_at')[:10]
+        ))()
 
-    for doc in documents:
-        status_emoji = {
-            'pending': '🔄',
-            'processing': '⏳',
-            'completed': '✅',
-            'failed': '❌'
-        }
+        if not documents:
+            await update.message.reply_text(
+                "📭 No submissions yet.\n\n"
+                "Send me a document to get started!"
+            )
+            return
 
-        message += (
-            f"{status_emoji[doc.status]} ID: `{doc.id}` - {doc.file_name}\n"
-            f"   Status: {doc.status.title()}"
-        )
+        message = "📋 **Your Recent Submissions:**\n\n"
 
-        if doc.similarity_score is not None:
-            message += f" | Score: {doc.similarity_score}%"
+        for doc in documents:
+            status_emoji = {
+                'pending': '🔄',
+                'processing': '⏳',
+                'completed': '✅',
+                'failed': '❌'
+            }
 
-        message += "\n\n"
+            message += (
+                f"{status_emoji[doc.status]} ID: `{doc.id}` - {doc.file_name}\n"
+                f"   Status: {doc.status.title()}"
+            )
 
-    message += "\nUse `/check <id>` for detailed results."
+            if doc.similarity_score is not None:
+                message += f" | Score: {doc.similarity_score}%"
 
-    await update.message.reply_text(message, parse_mode='Markdown')
+            message += "\n\n"
+
+        message += "\nUse `/check <id>` for detailed results."
+
+        await update.message.reply_text(message, parse_mode='Markdown')
+
+    except TelegramUser.DoesNotExist:
+        await update.message.reply_text("❌ User not found. Please use /start first.")
 
 
 async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -176,7 +177,7 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
     user = update.effective_user
     document = update.message.document
 
-    # Get or create user
+    # Get or create user - FIXED
     telegram_user, _ = await sync_to_async(TelegramUser.objects.get_or_create)(
         telegram_id=user.id,
         defaults={
@@ -199,6 +200,7 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
         user=telegram_user,
         date=today,
     )
+
     if usage.documents_submitted >= 10:
         await update.message.reply_text(
             "⚠️ You've reached your daily limit of 10 submissions.\n"
@@ -230,7 +232,7 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
     file_path = f"/tmp/{file.file_unique_id}_{document.file_name}"
     await file.download_to_drive(file_path)
 
-    # Create document record
+    # Create document record - FIXED
     doc = await sync_to_async(Document.objects.create)(
         user=telegram_user,
         file_name=document.file_name,
@@ -239,18 +241,17 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
         telegram_file_id=document.file_id,
     )
 
-    # Update usage
+    # Update usage - FIXED
     usage.documents_submitted += 1
     await sync_to_async(usage.save)()
 
     # Send confirmation
     await update.message.reply_text(
-        f"📄 Received: **{document.file_name}**\n"
+        f"📄 Received: {document.file_name}\n"
         f"📊 Size: {document.file_size / 1024:.1f} KB\n\n"
         f"⏳ Processing... This may take a few minutes.\n"
-        f"📌 Submission ID: `{doc.id}`\n\n"
-        f"I'll notify you when complete!",
-        parse_mode='Markdown'
+        f"📌 Submission ID: {doc.id}\n\n"
+        f"I'll notify you when complete!"
     )
 
     # TODO: Queue for processing with Celery
