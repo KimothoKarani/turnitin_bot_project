@@ -266,7 +266,7 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
         )
 
         # ✅ FIXED: Trigger Celery task
-        await sync_to_async(process_document_submission.delay)(doc.id)
+        process_document_submission.delay(str(doc.id))
 
         logger.info(f"Document {doc.id} uploaded by user {user.id} and queued for processing")
 

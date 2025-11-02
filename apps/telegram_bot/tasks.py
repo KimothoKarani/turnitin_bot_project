@@ -45,6 +45,11 @@ def process_document_submission(self, document_id):
     Runs asynchronously via Celery
     """
     try:
+        # Convert string back to UUID
+        from uuid import UUID
+        if isinstance(document_id, str):
+            document_id = UUID(document_id)
+
         document = Document.objects.get(id=document_id)
         document.mark_processing()
 
